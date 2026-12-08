@@ -1,153 +1,227 @@
 # Docs Agent
 
 [![CI](https://github.com/AleksAndriushyn/docs-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/AleksAndriushyn/docs-agent/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 
-CLI agents that answer questions about your files via tool calling. Fully local mode:
-Ollama (LLM + embeddings) and Qdrant in embedded mode, nothing leaves the machine.
+Agents that answer questions about your own code and documents, with every claim linked to
+`file:line`. Runs fully on your machine (Ollama + Qdrant), or on the Claude API.
 
-## Setup
+Point it at a folder, it indexes the files into a hybrid vector store, and a small team of agents
+answers questions over them: one searches and reads, one writes and runs tests, a supervisor
+delegates between them. It comes as a CLI, a desktop app and an MCP server, and every change is
+measured with its own eval suite.
+
+Built as a learning project for moving into AI engineering, on real material: the ArduPilot
+documentation and the Mission Planner ground station source (C#).
+
+## Highlights
+
+- **Local first.** LLM (`qwen3.6`), embeddings and reranker run locally; nothing leaves the
+  machine unless you pick the Claude provider. One agent loop serves both, with streaming,
+  tool calling, token and cost accounting.
+- **Hybrid retrieval.** Code is chunked by functions and classes (tree-sitter), docs by headings.
+  Dense vectors and BM25 are fused with RRF in Qdrant, then a multilingual cross-encoder reranks
+  the top candidates, so Russian questions find English code.
+- **Citations that can't be invented.** The model cites `[n]`; code maps the numbers back to exact
+  `file:line` refs, which also survive the supervisor rephrasing a sub-agent's answer.
+- **Agents as tools.** The supervisor calls the researcher and the tester as tools, each in a fresh
+  context. The tester writes pytest tests into a sandbox and runs them only after you approve.
+- **Measured, not eyeballed.** Retrieval benchmark (hit@k, MRR) and answer evals: hand-checked
+  references, an LLM judge, a deterministic check for parameter names and numbers that catches a
+  lenient judge, and trap questions that have no answer in the base.
+- **Desktop app.** FastAPI + React in a native window: add folders, watch indexing, chat with live
+  agent activity, click a citation to open the file at that line.
+- **MCP server.** The same index as tools for Claude Code, Claude Desktop or any MCP client.
+
+## Results
+
+Answer quality of the local agent (`qwen3.6` via Ollama), graded by Claude Opus as the judge:
+
+| Dataset | Correct | Fact recall | Key terms in answer | Honest "not found" | Cites the right file | Median time |
+|---|---|---|---|---|---|---|
+| ArduPlane docs (15 + 3 traps) | 93% | 99% | 98% | 3 / 3 | 100% | 16 s |
+| Mission Planner C# source (7 + 2 traps) | 71% | 89% | 96% | 1 / 2 | 71% | 25 s |
+
+Code is harder than prose. The misses are about internals rather than invented APIs: the agent
+named the fallback path for downloading parameters (`PARAM_REQUEST_LIST`) as the main one instead
+of MAVFTP, left out details of a call chain, and answered one trap question with speculation after
+correctly saying the feature doesn't exist.
+
+Retrieval on Mission Planner questions, hybrid search alone vs. with the reranker:
+
+| | hit@1 | hit@3 | hit@5 | MRR@5 | Added latency |
+|---|---|---|---|---|---|
+| Hybrid (dense + BM25, RRF) | 0.38 | 0.50 | 0.75 | 0.49 | |
+| + cross-encoder rerank of 16 candidates | **0.50** | **0.88** | **0.88** | **0.67** | 1.9 s on CPU |
+
+What the evals taught along the way:
+
+- **Judges disagree.** On the same answers, `qwen3.6` judging itself scored 87% correct,
+  `gemma4:26b` 80% and Claude Opus 73%. A model grading its own output is lenient, so the default
+  report puts an independent deterministic check next to the judge.
+- **The reference was wrong more than once.** Two "regressions" of the reranker turned out to be
+  better answers than the reference allowed. Questions now accept several correct files.
+- **Low temperature breaks thinking models.** At `temperature=0.2` qwen3.6 loops in its reasoning;
+  0.6, the vendor's value, fixes it.
+
+The datasets are small (27 questions), so treat differences under ~10 points as noise.
+Raw results are in [`evals/results/`](evals/results).
+
+## How it works
+
+```mermaid
+flowchart LR
+    Q[Question] --> S[Supervisor]
+    S -- ask_researcher --> R[Researcher]
+    S -- ask_tester --> T[Tester]
+    R -- rag_search --> H[Hybrid search<br/>dense + BM25, RRF]
+    H --> RR[Cross-encoder<br/>rerank]
+    RR --> QD[(Qdrant)]
+    R -- grep / read_file / list_dir --> F[Working folder]
+    T -- pytest, after approval --> SB[Sandbox]
+    R --> C["Answer with [n]<br/>-> file:line sources"]
+```
+
+Indexing: `rag/loaders.py` reads code, Markdown/reST, `.docx` and `.xlsx`; `rag/chunking.py` splits
+code by syntax tree and docs by headings; each chunk gets a dense vector (Ollama,
+`qwen3-embedding:0.6b`) and a BM25 sparse vector. Re-indexing is incremental by file hash.
+
+## Quick start
+
+Requirements: Python 3.10+, [Ollama](https://ollama.com), Docker (for Qdrant), Node 20.19+ for the app UI.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+git clone https://github.com/AleksAndriushyn/docs-agent.git && cd docs-agent
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
+cp .env.example .env                  # add ANTHROPIC_API_KEY only to use Claude
 
-ollama pull qwen3-embedding:0.6b                 # embeddings for RAG
-OLLAMA_CONTEXT_LENGTH=32768 ollama serve          # default context is too small for agents
+ollama pull qwen3.6                   # agent model
+ollama pull qwen3-embedding:0.6b      # embeddings
+docker compose up -d                  # Qdrant on :6333, set QDRANT_URL=http://localhost:6333 in .env
 
-docker compose up -d                              # Qdrant server, dashboard: http://localhost:6333/dashboard
-# and QDRANT_URL=http://localhost:6333 in .env; without it an embedded store in ./qdrant_data is used
+python -m rag.ingest --src ./docs --collection docs
+python agent.py --collection docs --root ./docs --provider local \
+    -q "Which parameter enables throttle failsafe?"
 ```
 
-## Agents
+The sample corpus in [`docs/`](docs) is 133 pages of the ArduPlane wiki. Without `QDRANT_URL`
+an embedded store in `./qdrant_data` is used instead of the server.
 
-| `--agent`    | What it does                                                         |
-|--------------|----------------------------------------------------------------------|
-| `research`   | `rag_search` over the Qdrant index (reranked) + `grep` / `read_file` / `list_dir` in `--root` (default) |
-| `research-lg`| the same researcher as an explicit LangGraph graph, for comparison   |
-| `tester`     | writes pytest tests for code in `--root`, runs them in `sandbox/`    |
-| `supervisor` | delegates to the two agents above (`ask_researcher`, `ask_tester`)   |
+## Usage
+
+### Agents (CLI)
+
+| `--agent` | What it does |
+|---|---|
+| `research` (default) | `rag_search` over the index plus `grep` / `read_file` / `list_dir` in `--root` |
+| `research-lg` | the same researcher as a LangGraph graph, for comparison |
+| `tester` | writes pytest tests for code in `--root`, runs them in `sandbox/` after `[y/N]` |
+| `supervisor` | delegates to the researcher and the tester |
 
 ```bash
-python agent.py --root ./docs -q "Which parameter enables throttle failsafe?"
-python agent.py --agent research --collection work --root ~/Documents/MissionPlanner --provider local -v
-python agent.py --agent tester --root ./src --provider local
-python agent.py --agent supervisor --root ./src --provider local -v
+python agent.py --agent supervisor --collection docs --root ./docs --provider local -v
 ```
 
-`-v` shows tool calls, sub-agent activity and the model's reasoning.
-The tester asks `[y/N]` before every pytest run.
+`-v` shows tool calls, sub-agent activity and the model's reasoning. After each answer the CLI
+prints tokens and, for Claude, the cost.
 
-`research-lg` (`agents/langgraph_agent.py`) shares the prompt, tools, citations and tool execution
-with the hand-written loop in `core/llm.py`, so an eval run with `--framework langgraph`
-measures the framework and nothing else.
-
-## RAG index
+### Indexing
 
 ```bash
-python -m rag.ingest --src ~/work --collection docs     # incremental: unchanged files are skipped
-python -m rag.ingest --src ~/work --reset                # rebuild from scratch
-python -m rag.search "throttle failsafe" -k 5 --full     # debug retrieval without an LLM
+python -m rag.ingest --src ~/code/project --collection work          # incremental
+python -m rag.ingest --src ~/code/project --include 'src/**' --exclude '**/*.Designer.cs'
+python -m rag.ingest @sources/missionplanner.args --dry-run          # args from a file
+python -m rag.search "throttle failsafe" -k 5 --full                 # retrieval only, no LLM
 ```
 
-Supported: `.py .cs .c/.cpp/.h/.hpp` (chunked by functions/classes via tree-sitter),
-`.md .rst .txt` (by headings), `.docx .xlsx`.
-Each chunk is stored with a dense vector (Ollama) and a BM25 sparse vector; search fuses both with RRF.
-The top 16 hybrid candidates are then reordered by a multilingual cross-encoder
-(`jina-reranker-v2-base-multilingual`, ~1.9 s per query on CPU); `--no-rerank` in `rag.search` compares.
+Supported: `.py .cs .c .cpp .h .hpp` (by functions/classes), `.md .rst .txt` (by headings),
+`.docx`, `.xlsx`. Globs: `*` stays in one folder, `**` spans folders.
+
+### Desktop app
 
 ```bash
-python -m evals.retrieval evals/retrieval_work.jsonl --collection work   # hit@k / MRR, hybrid vs reranked
+(cd app/web && npm install && npm run build)
+python -m app              # native window
+python -m app --browser    # same UI in the browser
 ```
 
-## Evals
+Knowledge bases (Qdrant collections) with a switcher, folders and files added through native
+pickers, indexing progress with Stop, saved chats per folder, live agent steps, clickable
+citations, and Run / Decline before the tester executes anything.
 
-Two levels:
-
-- **Retrieval** (`evals/retrieval.py`): does the right file reach the top-k? hit@k and MRR, hybrid vs reranked.
-- **Answers** (`evals/run.py`): the researcher (index only) answers each question in `evals/qa_*.jsonl`, an
-  LLM judge compares the answer with a hand-checked reference fact by fact, and citations are
-  checked against the expected files. Questions without an answer in the base check for
-  hallucinations: the agent should say it found nothing.
-
-```bash
-python -m evals.run evals/qa_docs.jsonl --collection docs --provider local
-python -m evals.run evals/qa_work.jsonl --collection work --source ~/Documents/MissionPlanner --provider anthropic
-python -m evals.run evals/qa_work.jsonl --collection work --framework langgraph   # LangGraph agent
-python -m evals.run evals/results/<run>.json --rejudge --judge claude   # re-grade saved answers
-python -m evals.report evals/results/*.json --md evals/REPORT.md
-```
-
-The judge is the local model by default (free); `--judge-model gemma4:26b` picks another local
-model, `--judge claude-code` grades through Claude Code on the Claude subscription (no API
-credits), `--judge claude` uses the paid API.
-`--source` limits retrieval to one indexed folder, so other folders in a shared collection
-never reach the API. Every answer also records tokens, cost and latency.
-
-## MCP server
-
-`mcp_servers/rag.py` exposes the index to any MCP client (Claude Code, Claude Desktop, a LangChain
-agent) over stdio: `list_collections`, `rag_search` (hybrid + reranked) and `read_file`.
+### MCP server
 
 ```bash
 claude mcp add docs-rag -- "$PWD/.venv/bin/python" -m mcp_servers.rag
 ```
 
-Ollama and Qdrant must be running; the client starts the server process itself.
+Tools: `list_collections`, `rag_search` (hybrid + reranked), `read_file`. Ollama and Qdrant must
+be running; the client starts the server itself.
 
-## Desktop app
-
-```bash
-cd app/web && npm install && npm run build && cd ../..   # once, and after UI changes
-python -m app                                          # native window
-python -m app --browser                                # same UI in the browser
-```
-
-- Left panel: add folders or files (native pickers), see indexing progress, edit include/exclude
-  globs, reindex or remove a source. Sources live in `data/sources.json`; on first start the
-  ones from `sources/*.args` are imported, so nothing indexed via the CLI is redone.
-- Chat: the supervisor on the local model, streamed, with agent activity, model reasoning,
-  clickable `[n]` citations (open the file in VS Code at the line) and Run/Decline for tests.
-- Chats are saved per working folder in `data/chats/` with a history picker. An answer keeps
-  running when you switch away, and the chat reattaches to it when you come back; the live turn
-  shows elapsed time and the agent's current step. Stop cancels at the next streamed token.
-- The selected source is the working folder for the researcher and the tester.
-
-UI development: `python -m app --browser` for the API, then `npm run dev` in `app/web` (proxies `/api`).
-
-## Docker
+### Docker
 
 ```bash
 docker compose --profile app up -d --build    # app + Qdrant -> http://127.0.0.1:8765
-docker compose --profile app down
 ```
 
-`docker compose up -d` without the profile still starts only Qdrant.
+Ollama stays on the host. The port is bound to `127.0.0.1` only: the app has no auth and the
+tester runs code. Indexed folders are mounted read-only at their host paths (`SOURCES_DIR`,
+default `~/Documents`).
 
-- Ollama stays on the host (the container has no GPU) and is reached via `host.docker.internal`.
-- Sources are stored by absolute host path, so `~/Documents` is mounted read-only at the same path;
-  set `SOURCES_DIR` to mount another folder. `data/` is shared with `python -m app`.
-- The port is bound to `127.0.0.1` only: there is no auth, and the tester runs code.
-- `.env` is passed at runtime and never baked into the image; reranker and BM25 models are cached
-  in the `model-cache` volume.
-- Opening a cited file in an editor is not available inside the container.
+### Evals
 
-## Layout
+```bash
+python -m evals.retrieval evals/retrieval_work.jsonl --collection work          # hit@k, MRR
+python -m evals.run evals/qa_docs.jsonl --collection docs --provider local       # answers
+python -m evals.run evals/results/<run>.json --rejudge --judge-model gemma4:26b  # re-grade only
+python -m evals.report evals/results/*.json
+```
+
+Judges: the local model (default), another local model (`--judge-model`), Claude through the
+Claude Code CLI (`--judge claude-code`, uses a Claude subscription) or the Claude API
+(`--judge claude`). `--rejudge` grades saved answers again without rerunning the agent.
+
+## Configuration
+
+All settings live in `.env`; see [`.env.example`](.env.example). The main ones:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LOCAL_MODEL` | `qwen3.6` | Ollama model for the agents |
+| `LOCAL_URL` | `http://localhost:11434/v1` | Ollama (OpenAI-compatible API) |
+| `AGENT_MODEL` | `claude-opus-5-5` | model for `--provider anthropic` |
+| `EMBED_MODEL` | `qwen3-embedding:0.6b` | embeddings |
+| `QDRANT_URL` | unset (embedded store) | Qdrant server |
+| `RERANK_MODEL` | `jinaai/jina-reranker-v2-base-multilingual` | empty disables reranking |
+
+Ollama's default context window is small for agents: start it with
+`OLLAMA_CONTEXT_LENGTH=32768 ollama serve`.
+
+## Project layout
 
 ```
 agent.py        CLI
-core/           agent loop for both providers, tools, workspace, console output
-rag/            loaders, chunking, embeddings, Qdrant store, ingest, search
-agents/         researcher, tester, supervisor, LangGraph variant of the researcher
-mcp_servers/    MCP server over the RAG index
-app/            desktop app: FastAPI + pywebview, React UI in app/web, saved chats
-evals/          retrieval and answer evals, judges, reports
-tests/          pytest
+core/           agent loop for both providers, tools, workspace sandboxing, usage and pricing
+rag/            loaders, chunking, embeddings, Qdrant store, ingest, search, rerank
+agents/         researcher, tester, supervisor, citations, LangGraph variant
+mcp_servers/    MCP server over the index
+app/            desktop app: FastAPI + pywebview, React UI in app/web
+evals/          retrieval and answer evals, judges, deterministic checks, results
+tests/          pytest (no Ollama or Qdrant needed; runs in CI)
+docs/           ArduPlane wiki sample corpus (CC BY-SA 3.0)
 ```
 
-## Tests
+## Roadmap
 
-```bash
-pytest
-```
+- MCP server for flight logs (`.bin` / `.tlog` via pymavlink), so answers can link a log event to
+  the documentation.
+- Tracing with Langfuse.
+- Model routing: a light path for simple questions, measured with the evals.
+
+## License
+
+Code: [MIT](LICENSE). The ArduPlane pages in [`docs/`](docs) come from the
+[ArduPilot wiki](https://github.com/ArduPilot/ardupilot_wiki) under CC BY-SA 3.0, see
+[`docs/README.md`](docs/README.md).

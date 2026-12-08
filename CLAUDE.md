@@ -29,6 +29,7 @@ about files in a folder via tool calling.
 - Docker: `docker compose --profile app up -d --build` -> http://127.0.0.1:8765 (app + Qdrant;
   Ollama stays on the host via `host.docker.internal`; `~/Documents` is mounted read-only at the
   same path because sources are stored as absolute paths). Without `--profile app` only Qdrant starts.
+- Work collection `work`: MissionPlanner (main code + plugins), see `sources/missionplanner.args`.
 - Settings via `.env` (see `.env.example`).
 
 ## Plan (by week)
